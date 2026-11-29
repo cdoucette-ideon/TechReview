@@ -11,6 +11,7 @@ __pycache__/
 .venv/
 venv/
 .DS_Store
+._*
 narrative_pipeline/output/
 dbt_project/profiles.yml
 dbt_project/profiles.yml

@@ -127,3 +127,77 @@ narrative_pipeline/     Gemini-based narrative generation
 scripts/run_pipeline.sh end-to-end runner
 data/raw/               downloaded files (gitignored, populated by ingestion/)
 ```
+
+## Data quality checks (added for review)
+
+Two checks added on top of the original pipeline, picked because they protect against the two
+failure modes most likely to go unnoticed: a silently wrong number reaching the mart, and a job
+quietly succeeding despite real failures. Both are built and verified below, not just declared.
+
+### Check 1: observation uniqueness before the pivot
+
+**What it protects against.** `int_observations_pivoted.sql` collapses rows per station, date, and
+element using `max()`, which assumes there's never more than one row per combination. Nothing
+enforced that assumption. If NOAA ever reissues a corrected reading for a date already ingested,
+`max()` would silently keep whichever value is numerically larger, correction or not, with nothing
+to flag it. This is the one place in the pipeline that could produce a confidently wrong number
+instead of a missing one.
+
+**What was built.** A `dbt_utils.unique_combination_of_columns` test on
+`(station_id, obs_date, element)`, added to `stg_observations` in
+`dbt_project/models/staging/_staging__models.yml`. It runs before the pivot, so a violation is
+caught at the layer where the ambiguity actually exists.
+
+**What was tested.** Confirmed the check passes cleanly on the real dataset (38/38 tests), then
+proved it actually fires: inserted a deliberate duplicate TMAX reading for Calgary on 2024-01-01
+directly into `raw.observations`, reran the test, and got:
+
+```
+FAIL 1 dbt_utils_unique_combination_of_columns_stg_observations_station_id__obs_date__element
+  Got 1 result, configured to fail if != 0
+```
+
+Removed the duplicate and confirmed a clean pass again (38/38), ruling out a false positive on
+legitimate data.
+
+**Who should be told.** Whoever owns the pipeline run, immediately, since this fails the dbt build
+before any mart or narrative is generated from the ambiguous data.
+
+**How to run it.**
+```bash
+cd dbt_project
+dbt test --select stg_observations
+```
+
+### Check 2: narrative job fails loudly on partial failure
+
+**What it protects against.** `generate_narratives.py` could fail on some rows and still exit 0,
+reporting success despite a partial failure. This isn't hypothetical: a real run against live
+Gemini hit the API's daily free-tier quota partway through, failed 3 of 15 rows, and still printed
+`Done.` and exited successfully. On a schedule, that failure would go completely unnoticed.
+
+**What was built.** A failure counter around the existing per-row try/except in
+`narrative_pipeline/generate_narratives.py`. If any row fails, the script prints a summary and
+exits non-zero instead of exiting 0 regardless of outcome. No other logic (rate limiting, retries,
+the upsert) was changed.
+
+**What was tested.** Forced the failure path with a deliberately invalid `GEMINI_API_KEY` (no need
+to wait out the real quota reset) against the 3 rows that failed in the earlier live run:
+
+```
+Done with 3 failure(s) out of 3 attempted.
+exit code: 1
+```
+
+Then confirmed the success path is unaffected, using `--dry-run` against the same rows (exit 0,
+prompts built correctly, no API call made).
+
+**Who should be told.** Whoever is running or scheduling the job, via the exit code and the printed
+summary. If this ever runs on a schedule, whoever is on call for the pipeline, since a partial
+failure here means a day's narratives are incomplete.
+
+**How to run it.**
+```bash
+cd narrative_pipeline
+python generate_narratives.py --limit N   # exits non-zero if any row fails
+```
