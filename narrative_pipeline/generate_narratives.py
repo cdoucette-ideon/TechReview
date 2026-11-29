@@ -10,6 +10,7 @@ Requires GEMINI_API_KEY in the environment (see .env.example).
 """
 import argparse
 import os
+import sys
 import time
 from pathlib import Path
 
@@ -94,10 +95,12 @@ def main():
     genai.configure(api_key=api_key)
     model = genai.GenerativeModel(MODEL_NAME, system_instruction=SYSTEM_INSTRUCTION)
 
+    failures = 0
     for i, row in enumerate(todo):
         try:
             narrative = generate_one(model, row)
         except Exception as e:
+            failures += 1
             print(f"  [{i}] FAILED {row['city_name']} {row['obs_date']}: {e}")
             time.sleep(RATE_LIMIT_SLEEP_SECONDS)
             continue
@@ -118,6 +121,9 @@ def main():
         time.sleep(RATE_LIMIT_SLEEP_SECONDS)
 
     con.close()
+    if failures:
+        print(f"Done with {failures} failure(s) out of {len(todo)} attempted.")
+        sys.exit(1)
     print("Done.")
 
 
